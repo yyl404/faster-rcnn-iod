@@ -1,0 +1,96 @@
+# VOC Incremental Learning Configuration for Debugging
+# This config uses smaller settings for quick testing
+
+dataset:
+  name: 'voc'
+  data_root: './data/VOCdevkit'
+  year: '2007'
+  image_set: 'trainval'
+  test_set: 'test'
+  
+  # Simplified task splits for debugging
+  task_splits:
+    - [0, 1, 2, 3, 4]  # Task 0: 5 classes
+    - [5, 6, 7, 8, 9]  # Task 1: 5 classes
+  
+  classes:
+    - '__background__'
+    - 'aeroplane'
+    - 'bicycle'
+    - 'bird'
+    - 'boat'
+    - 'bottle'
+    - 'bus'
+    - 'car'
+    - 'cat'
+    - 'chair'
+    - 'cow'
+    - 'diningtable'
+    - 'dog'
+    - 'horse'
+    - 'motorbike'
+    - 'person'
+    - 'pottedplant'
+    - 'sheep'
+    - 'sofa'
+    - 'train'
+    - 'tvmonitor'
+
+model:
+  architecture: 'faster_rcnn'
+  backbone: 'resnet50'
+  pretrained: true
+  num_classes: 21
+  
+  rpn_pre_nms_top_n_train: 2000
+  rpn_pre_nms_top_n_test: 1000
+  rpn_post_nms_top_n_train: 2000
+  rpn_post_nms_top_n_test: 1000
+  rpn_nms_thresh: 0.7
+  
+  box_score_thresh: 0.05
+  box_nms_thresh: 0.5
+  box_detections_per_img: 100
+
+training:
+  # Smaller settings for quick testing
+  batch_size: 2
+  num_epochs: 3  # Reduced for debugging
+  learning_rate: 0.005
+  momentum: 0.9
+  weight_decay: 0.0005
+  
+  lr_scheduler: 'step'
+  lr_steps: [2]  # Reduced
+  lr_gamma: 0.1
+  
+  optimizer: 'sgd'
+  clip_grad_norm: 10.0
+  
+  save_interval: 1
+  checkpoint_dir: './checkpoints_debug'
+  
+  device: 'cuda'
+  num_workers: 2  # Reduced for debugging
+
+incremental:
+  distillation: true
+  distillation_weight: 1.0
+  distillation_type: 'feature'
+  temperature: 2.0
+  
+  use_exemplars: false
+  exemplars_per_class: 20
+  
+  freeze_backbone: false
+  freeze_rpn: false
+
+evaluation:
+  batch_size: 1
+  iou_threshold: 0.5
+  confidence_threshold: 0.05
+
+logging:
+  log_interval: 10  # More frequent logging
+  use_tensorboard: false  # Disabled for debugging
+  tensorboard_dir: './runs_debug'

@@ -1,0 +1,120 @@
+# VOC Incremental Learning Configuration
+
+dataset:
+  name: 'voc'
+  # 训练集路径 (Trainval)
+  data_root: '/data1/fzc/datasets/VOCtrainval_06-Nov-2007/VOCdevkit/'
+  
+  # 新增：测试集路径 (Test)
+  test_data_root: '/data1/fzc/datasets/VOCtest_06-Nov-2007/VOCdevkit/'
+  
+  year: '2007'
+  image_set: 'trainval'
+  test_set: 'test'       # 现在可以放心用 'test' 了，因为路径对上了
+  
+  # ... (后面的 task_splits 等保持不变) ...
+  
+  # Incremental task splits
+  task_splits:
+    - [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]                
+    - [15, 16, 17, 18, 19]           
+
+  # Class names (20 VOC classes + background)
+  classes:
+    - '__background__'
+    - 'aeroplane'
+    - 'bicycle'
+    - 'bird'
+    - 'boat'
+    - 'bottle'
+    - 'bus'
+    - 'car'
+    - 'cat'
+    - 'chair'
+    - 'cow'
+    - 'diningtable'
+    - 'dog'
+    - 'horse'
+    - 'motorbike'
+    - 'person'
+    - 'pottedplant'
+    - 'sheep'
+    - 'sofa'
+    - 'train'
+    - 'tvmonitor'
+
+model:
+  architecture: 'faster_rcnn'
+  backbone: 'resnet50'
+  pretrained: False
+  pretrained_path: '/data3/code/fzc/code1/fasterrcnn/resnet50.pth'
+  num_classes: 21  # 20 classes + background
+  
+  min_size: [480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800]
+  # 测试时通常固定为 800 (代码会自动处理，如果 eval 模式下 min_size 是 list，它会取最后一个或平均，通常建议测试固定)
+  # 这里我们利用 torchvision 的特性：如果是 list，训练随机选；测试取 list[-1] (800)。完美。
+  max_size: 1333
+
+  # RPN parameters
+  rpn_pre_nms_top_n_train: 2000
+  rpn_pre_nms_top_n_test: 1000
+  rpn_post_nms_top_n_train: 2000
+  rpn_post_nms_top_n_test: 1000
+  rpn_nms_thresh: 0.7
+  
+  # ROI parameters
+  box_score_thresh: 0.05
+  box_nms_thresh: 0.5
+  box_detections_per_img: 100
+
+training:
+  # Basic training parameters
+  batch_size: 16
+  num_epochs: 30
+  learning_rate: 0.02
+  momentum: 0.9
+  weight_decay: 0.0001
+  
+  # Learning rate schedule
+  lr_scheduler: 'step'
+  lr_steps: [14, 18]
+  lr_gamma: 0.1
+  
+  # Optimizer
+  optimizer: 'sgd'
+  
+  # Gradient clipping
+  clip_grad_norm: 10.0
+  
+  # Checkpointing
+  save_interval: 1
+  checkpoint_dir: './checkpoints_voc'
+  
+  # Device
+  device: 'cuda:3'
+  num_workers: 8
+
+incremental:
+  # Incremental learning settings
+  distillation: False
+  distillation_weight: 1.0
+  distillation_type: 'feature'  # 'feature' or 'response'
+  temperature: 2.0
+  
+  # Exemplar settings (for replay-based methods)
+  use_exemplars: false
+  exemplars_per_class: 20
+  
+  # Fine-tuning settings
+  freeze_backbone: false
+  freeze_rpn: false
+
+evaluation:
+  batch_size: 1
+  iou_threshold: 0.5
+  confidence_threshold: 0.05
+
+logging:
+  log_interval: 50
+  use_tensorboard: true
+  tensorboard_dir: './runs'
