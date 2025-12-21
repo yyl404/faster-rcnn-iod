@@ -6,7 +6,6 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-import copy
 import torch.nn as nn
 from .distillation import DistillationManager
 from models.losses import DistillationLoss
@@ -21,7 +20,8 @@ class IncrementalTrainer:
         # Training history
         self.history = {'train_loss': [], 'val_map': [], 'task_id': []}
     
-    def train_task(self, task_id, train_dataset, val_dataset=None, evaluator=None):
+    def train_task(self, task_id, train_dataset, val_dataset=None, evaluator=None, base_model=None,
+                  vsp_loss=None, vsp_weight=1.0):
         print(f"\n{'='*60}\nTraining Task {task_id}\n{'='*60}\n")
         
         # Freeze params if needed (Strategy A usually doesn't freeze, but relies on NSGP)
@@ -55,7 +55,7 @@ class IncrementalTrainer:
         for epoch in range(num_epochs):
             print(f"\nEpoch {epoch + 1}/{num_epochs}")
             
-            avg_loss = self._train_one_epoch(train_loader, optimizer)
+            avg_loss = self._train_one_epoch(train_loader, optimizer, base_model, vsp_loss, vsp_weight)
             
             if lr_scheduler:
                 lr_scheduler.step()
@@ -81,7 +81,7 @@ class IncrementalTrainer:
             best_model_path = os.path.join(checkpoint_dir, 'model_last.pth')
         return best_model_path
     
-    def _train_one_epoch(self, train_loader, optimizer):
+    def _train_one_epoch(self, train_loader, optimizer, base_model=None, vsp_loss=None, vsp_weight=1.0):
         self.model.train()
         total_loss = 0.0
         pbar = tqdm(train_loader, desc="  Training")
@@ -90,11 +90,20 @@ class IncrementalTrainer:
             images = [img.to(self.device) for img in images]
             targets = [{k: v.to(self.device) for k, v in t.items()} for t in targets]
             
+            # Generate pseudo labels
+            if base_model is not None:
+                with torch.no_grad():
+                    pseudo_labels = base_model(images)
+                    targets = self.merge_targets([targets, pseudo_labels])
+
             # Filter empty
             if not any(len(t['boxes']) > 0 for t in targets): continue
             
             loss_dict = self.model(images, targets)
             losses = sum(loss for loss in loss_dict.values())
+
+            if vsp_loss is not None and vsp_weight > 0:
+                losses = losses + vsp_weight * vsp_loss.get_loss()
             
             optimizer.zero_grad()
             losses.backward()
@@ -160,3 +169,22 @@ class IncrementalTrainer:
         if scheduler_name == 'step':
             return optim.lr_scheduler.MultiStepLR(optimizer, milestones=self.config['training']['lr_steps'], gamma=self.config['training']['lr_gamma'])
         return None
+    
+    def merge_targets(self, targets_list):
+        assert len(targets_list) > 0, f"Received empty targets list"
+        for i in range(len(targets_list)):
+            assert isinstance(targets_list[i], list), f"Expect list type for each targets, but received {type(targets_list[i])} for {i}-th targets"
+        targets_merged = [{'boxes': None, 'labels': None} for _ in range(len(targets_list[0]))]
+        for i in range(len(targets_list)):
+            assert len(targets_list[i])==len(targets_merged), f"Expect all targets in the same len, but got {len(targets_merged)} for 0-th targets and {len(targets_list[i])} for {i}-th targets"
+            for j in range(len(targets_list[i])):
+                if targets_merged[j]['boxes'] is not None:
+                    targets_merged[j]['boxes'] = torch.cat([targets_merged[j]['boxes'], targets_list[i][j]['boxes']])
+                else:
+                    targets_merged[j]['boxes'] = targets_list[i][j]['boxes']
+                
+                if targets_merged[j]['labels'] is not None:
+                    targets_merged[j]['labels'] = torch.cat([targets_merged[j]['labels'], targets_list[i][j]['labels']])
+                else:
+                    targets_merged[j]['labels'] = targets_list[i][j]['labels']
+        return targets_merged

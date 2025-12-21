@@ -1,133 +1,122 @@
 """
-Vector Space Projection Regularization (VSPReg) / Gradient Projection Module
-Corresponds to 'ultralytics/engine/vspreg.py'.
-Projects gradients to the Null Space of previous tasks.
+VSPRegLoss: Variance-Scaled Projection Regularization
+对齐参考仓库 ultralytics/engine/vspreg.py，实现基于权重更新的投影正则。
 """
-import os
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+import os
 
-class VSPRegHandler:
-    def __init__(self, model, config):
-        self.model = model
-        self.config = config
-        self.device = next(model.parameters()).device
-        self.hooks = []
-        
-        # 存储累积的特征子空间 (Basis Vectors)
-        # key: layer_name, value: U [Dim, Rank]
-        self.subspaces = {}
 
-    def _get_save_path(self, task_id):
-        ckpt_dir = self.config['training']['checkpoint_dir']
-        return os.path.join(ckpt_dir, f'feature_space_task_{task_id}.pt')
+class VSPRegLoss:
+    """
+    基于主成分子空间的权重更新投影长度正则
+    """
 
-    def load_subspaces(self, current_task_id):
-        """
-        加载之前所有任务的子空间，并进行正交并集 (Orthogonal Union)
-        """
-        if current_task_id == 0:
-            return
+    def __init__(self, model_update, model_base, module_names, components, variances, means, alpha=1.0, beta=0.0):
+        self.model_update = model_update
+        self.model_base = model_base
+        self.module_names = module_names
+        self.components = components
+        self.variances = variances
+        self.means = means
+        self.alpha = alpha
+        self.beta = beta
 
-        print(f"[VSPReg] Loading subspaces from previous {current_task_id} tasks...")
-        
-        # 逐个任务加载
-        for t in range(current_task_id):
-            path = self._get_save_path(t)
-            if not os.path.exists(path):
-                print(f"  [Warning] Subspace file not found: {path}")
+        # 冻结并按累计能量截断（>0.9）
+        for key in components.keys():
+            _component = components[key]  # [g, n_comp, Dim]
+            _scale = variances[key]       # [g, n_comp]
+            _bias = means[key]            # [g, Dim]
+
+            _scale_cumsum = torch.cumsum(_scale, dim=-1)
+            _scale_cumsum_normalized = _scale_cumsum / _scale_cumsum[:, -1].clamp(min=1e-8)
+            max_r = 0
+            for i in range(len(_scale_cumsum_normalized)):
+                for j in range(len(_scale_cumsum_normalized[i])):
+                    if _scale_cumsum_normalized[i][j] > 0.9:
+                        max_r = max(max_r, j)
+                        break
+
+            components[key] = _component[:, :max_r + 1]
+            variances[key] = _scale[:, :max_r + 1]
+
+            components[key].requires_grad_(False)
+            variances[key].requires_grad_(False)
+            means[key].requires_grad_(False)
+
+        # 缓存模块引用（兼容前缀，如 'model.backbone.' 与 'backbone.'）
+        self.update_modules, self.base_modules = {}, {}
+        for n, m in model_update.named_modules():
+            short = n.replace("model.", "") if n.startswith("model.") else n
+            if short in module_names:
+                self.update_modules[short] = m
+        for n, m in model_base.named_modules():
+            short = n.replace("model.", "") if n.startswith("model.") else n
+            if short in module_names:
+                self.base_modules[short] = m
+
+    def set_parameters(self, components, variances, means, alpha=0.9, beta=0.1):
+        self.components = components
+        self.variances = variances
+        self.means = means
+        for key in components.keys():
+            _component = components[key]
+            _scale = variances[key]
+            _bias = means[key]
+            _scale_cumsum = torch.cumsum(_scale, dim=-1)
+            _scale_cumsum_normalized = _scale_cumsum / _scale_cumsum[:, -1].clamp(min=1e-8)
+            max_r = 0
+            for i in range(len(_scale_cumsum_normalized)):
+                for j in range(len(_scale_cumsum_normalized[i])):
+                    if _scale_cumsum_normalized[i][j] > 0.9:
+                        max_r = max(max_r, j)
+                        break
+            components[key] = _component[:, :max_r + 1]
+            variances[key] = _scale[:, :max_r + 1]
+            components[key].requires_grad_(False)
+            variances[key].requires_grad_(False)
+            means[key].requires_grad_(False)
+        self.alpha = alpha
+        self.beta = beta
+
+    def get_loss(self):
+        loss = 0.0
+        for n in self.module_names:
+            proj = self.components[n]         # [g, n_comp, Dim]
+            scale = torch.sqrt(self.variances[n])  # [g, n_comp]
+            bias = self.means[n]              # [g, Dim]
+
+            u_mod = self.update_modules[n]
+            b_mod = self.base_modules[n]
+
+            if not isinstance(u_mod, nn.Conv2d) or not isinstance(b_mod, nn.Conv2d):
                 continue
-                
-            task_spaces = torch.load(path, map_location=self.device)
-            
-            for name, U_new in task_spaces.items():
-                if name not in self.subspaces:
-                    self.subspaces[name] = U_new
-                else:
-                    # 增量更新子空间：Orthogonal Union
-                    # 拼接旧基和新基
-                    U_old = self.subspaces[name]
-                    # [Dim, k_old + k_new]
-                    U_cat = torch.cat([U_old, U_new], dim=1)
-                    
-                    # QR 分解获取正交基
-                    try:
-                        # Q [Dim, Dim], R [Dim, k_total] -> full_matrices=False -> Q [Dim, k_total]
-                        Q, _ = torch.linalg.qr(U_cat, mode='reduced')
-                        
-                        # 限制秩，防止子空间占满整个空间导致无法学习 (Leave some space for new tasks)
-                        # 比如限制最多保留 95% 的维度
-                        max_rank = int(U_cat.shape[0] * 0.95)
-                        if Q.shape[1] > max_rank:
-                             Q = Q[:, :max_rank]
-                        
-                        self.subspaces[name] = Q
-                    except Exception as e:
-                        print(f"  [Warning] QR failed for {name}: {e}, keeping old subspace.")
-                        self.subspaces[name] = U_old
 
-        print(f"[VSPReg] Loaded subspaces for {len(self.subspaces)} layers.")
+            update_w = u_mod.weight.reshape(u_mod.groups, u_mod.weight.shape[0] // u_mod.groups, -1)
+            base_w = b_mod.weight.reshape(b_mod.groups, b_mod.weight.shape[0] // b_mod.groups, -1)
+            delta_w = F.normalize(update_w - base_w, p=2, dim=2)  # [g, c_out//g, Dim]
 
-    def register_hooks(self):
-        """
-        注册 Backward Hook 进行梯度投影
-        Grad_new = Grad - Grad * (U * U^T)
-        """
-        self.remove_hooks()
-        if not self.subspaces:
-            return
+            proj = proj.to(delta_w.device, delta_w.dtype)         # [g, n_comp, Dim]
+            bias = bias.to(delta_w.device, delta_w.dtype)         # [g, Dim]
+            scale = scale.to(delta_w.device, delta_w.dtype)       # [g, n_comp]
 
-        print("[VSPReg] Registering Gradient Projection Hooks...")
-        
-        # 查找对应的层
-        layer_dict = dict(self.model.model.backbone.named_modules())
-        
-        count = 0
-        for name, U in self.subspaces.items():
-            # name 是 "backbone.layer1..."
-            # layer_dict key 是 "layer1..." (因为我们是用 backbone.named_modules 遍历的)
-            local_name = name.replace("backbone.", "")
-            
-            if local_name in layer_dict:
-                module = layer_dict[local_name]
-                if hasattr(module, 'weight') and module.weight.requires_grad:
-                    # 确保 U 在正确的设备上
-                    if U.device != module.weight.device:
-                        self.subspaces[name] = U.to(module.weight.device)
-                        U = self.subspaces[name]
+            # 投影长度 + 偏置项
+            proj_len = (delta_w @ proj.transpose(1, 2)).norm(dim=2).mean()  # scalar
+            bias_len = (delta_w @ bias.unsqueeze(-1)).squeeze(-1).norm(dim=1).mean()  # scalar
 
-                    # 注册 hook
-                    h = module.weight.register_hook(self._get_proj_hook(U))
-                    self.hooks.append(h)
-                    count += 1
-        
-        print(f"[VSPReg] Hooks registered on {count} layers.")
+            loss = loss + self.alpha * proj_len + self.beta * bias_len
 
-    def _get_proj_hook(self, U):
-        def hook(grad):
-            # grad: [C_out, C_in, k, k]
-            # U: [Dim, Rank], where Dim = C_in * k * k
-            
-            # Flatten Gradient: [C_out, Dim]
-            shape = grad.shape
-            g_flat = grad.reshape(shape[0], -1)
-            
-            # Projection: g_proj = g - g @ (U @ U^T)
-            # 优化计算顺序: g_proj = g - (g @ U) @ U^T
-            
-            # 1. Project gradient onto subspace U: [C_out, Rank]
-            g_inner = torch.matmul(g_flat, U)
-            
-            # 2. Project back to full space: [C_out, Dim]
-            g_proj_component = torch.matmul(g_inner, U.t())
-            
-            # 3. Remove projected component (Keep orthogonal part)
-            g_new = g_flat - g_proj_component
-            
-            return g_new.reshape(shape)
-        return hook
+        loss = loss / max(1, len(self.module_names))
+        return loss
 
-    def remove_hooks(self):
-        for h in self.hooks:
-            h.remove()
-        self.hooks = []
+
+def load_vsp_spaces(ckpt_dir: str, task_id: int, device):
+    """
+    加载指定任务保存的 PCA 结果（components/variances/means）
+    """
+    path = os.path.join(ckpt_dir, f"feature_space_task_{task_id}.pt")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"VSPReg space not found: {path}")
+    data = torch.load(path, map_location=device)
+    return data

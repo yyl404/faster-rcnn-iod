@@ -2,55 +2,145 @@
 PASCAL VOC dataset loader for incremental learning
 """
 import os
+import warnings
 import torch
 from torch.utils.data import Dataset
 from PIL import Image
 import xml.etree.ElementTree as ET
 import numpy as np
+from typing import Dict, List, Sequence, Tuple
+
+# 全局类别定义，便于数据划分与解析共用
+VOC_CLASSES: List[str] = [
+    '__background__',
+    'aeroplane', 'bicycle', 'bird', 'boat', 'bottle', 'bus', 'car', 'cat',
+    'chair', 'cow', 'diningtable', 'dog', 'horse', 'motorbike', 'person',
+    'pottedplant', 'sheep', 'sofa', 'train', 'tvmonitor'
+]
+VOC_CLASS_TO_IDX: Dict[str, int] = {cls: idx for idx, cls in enumerate(VOC_CLASSES)}
+
+# 缓存拆分结果，避免重复解析
+_SPLIT_CACHE: Dict[Tuple[str, str, str, Tuple[Tuple[int, ...], ...]], List[List[Tuple[str, str]]]] = {}
+
+
+def _extract_labels(ann_path: str) -> Sequence[int]:
+    """从 VOC 标注文件中提取类别标签索引"""
+    if not os.path.exists(ann_path):
+        return []
+    try:
+        tree = ET.parse(ann_path)
+    except ET.ParseError:
+        return []
+    root = tree.getroot()
+    labels = []
+    for obj in root.findall('object'):
+        difficult = obj.find('difficult')
+        if difficult is not None and int(difficult.text) == 1:
+            continue
+        class_name = obj.find('name').text
+        if class_name in VOC_CLASS_TO_IDX:
+            labels.append(VOC_CLASS_TO_IDX[class_name])
+    return labels
+
+
+def build_incremental_image_splits(root: str, year: str, image_set: str,
+                                   task_splits: Sequence[Sequence[int]]) -> List[List[Tuple[str, str]]]:
+    """
+    按增量任务划分图像列表。依据图像包含的类别，将图像分配给 ratio 最低的相关任务。
+    返回格式：List[task_id][(year, file_name)]
+    """
+    cache_key = (root, year, image_set, tuple(tuple(s) for s in task_splits))
+    if cache_key in _SPLIT_CACHE:
+        return _SPLIT_CACHE[cache_key]
+
+    years = year.split('0712') if '0712' in year else [year]
+    records: List[Tuple[str, str]] = []
+    for y in years:
+        y = y or '2007'
+        voc_root = os.path.join(root, f'VOC{y}')
+        image_set_file = os.path.join(voc_root, 'ImageSets', 'Main', f'{image_set}.txt')
+        if not os.path.exists(image_set_file):
+            continue
+        with open(image_set_file, 'r') as f:
+            file_names = [x.strip() for x in f.readlines()]
+        records.extend([(y, fn) for fn in file_names])
+
+    num_tasks = len(task_splits)
+    ratio = [0.0 for _ in range(num_tasks)]
+    task_image_ids: List[List[Tuple[str, str]]] = [[] for _ in range(num_tasks)]
+
+    for y, file_name in records:
+        ann_path = os.path.join(root, f'VOC{y}', 'Annotations', f'{file_name}.xml')
+        labels = _extract_labels(ann_path)
+        if not labels:
+            continue
+
+        related_tasks = []
+        for idx, cls_ids in enumerate(task_splits):
+            if any(lbl in cls_ids for lbl in labels):
+                related_tasks.append(idx)
+
+        if not related_tasks:
+            continue
+
+        # 选择当前 ratio 最低的相关任务
+        target_task = min(related_tasks, key=lambda t: ratio[t])
+        task_image_ids[target_task].append((y, file_name))
+        task_class_count = max(1, len(task_splits[target_task]))
+        ratio[target_task] = len(task_image_ids[target_task]) / float(task_class_count)
+
+    _SPLIT_CACHE[cache_key] = task_image_ids
+    return task_image_ids
 
 
 class VOCIncrementalDataset(Dataset):
     def __init__(self, root, year='2007', image_set='trainval', 
-                 task_classes=None, transforms=None):
+                 task_classes=None, transforms=None, task_id=0,
+                 task_splits=None, image_ids: List[Tuple[str, str]] = None):
         self.root = root
         self.year = year
         self.image_set = image_set
         self.transforms = transforms
         self.task_classes = task_classes
+        self.task_id = task_id
+        self.task_splits = task_splits
+        self.provided_image_ids = image_ids
         
         # VOC class names (20 classes + background)
-        self.classes = [
-            '__background__', 
-            'aeroplane', 'bicycle', 'bird', 'boat', 'bottle', 'bus', 'car', 'cat',
-            'chair', 'cow', 'diningtable', 'dog', 'horse', 'motorbike', 'person',
-            'pottedplant', 'sheep', 'sofa', 'train', 'tvmonitor'
-        ]
-        
-        self.class_to_idx = {cls: idx for idx, cls in enumerate(self.classes)}
+        self.classes = VOC_CLASSES
+        self.class_to_idx = VOC_CLASS_TO_IDX
         
         self.images = []
         self.annotations = []
         self._load_dataset()
     
     def _load_dataset(self):
-        years = self.year.split('0712') if '0712' in self.year else [self.year]
-        for year in years:
-            if not year: year = '2007'
+        if self.provided_image_ids is not None:
+            # 已经由外部按任务划分好的 (year, file_name) 列表
+            records = self.provided_image_ids
+        else:
+            years = self.year.split('0712') if '0712' in self.year else [self.year]
+            records = []
+            for year in years:
+                year = year or '2007'
+                voc_root = os.path.join(self.root, f'VOC{year}')
+                image_set_file = os.path.join(voc_root, 'ImageSets', 'Main', f'{self.image_set}.txt')
+
+                if not os.path.exists(image_set_file):
+                    continue
+
+                with open(image_set_file, 'r') as f:
+                    file_names = [x.strip() for x in f.readlines()]
+                records.extend([(year, fn) for fn in file_names])
+
+        for year, file_name in records:
+            year = year or '2007'
             voc_root = os.path.join(self.root, f'VOC{year}')
-            image_set_file = os.path.join(voc_root, 'ImageSets', 'Main', f'{self.image_set}.txt')
-            
-            if not os.path.exists(image_set_file):
-                continue
-            
-            with open(image_set_file, 'r') as f:
-                file_names = [x.strip() for x in f.readlines()]
-            
-            for file_name in file_names:
-                img_path = os.path.join(voc_root, 'JPEGImages', f'{file_name}.jpg')
-                ann_path = os.path.join(voc_root, 'Annotations', f'{file_name}.xml')
-                if os.path.exists(img_path) and os.path.exists(ann_path):
-                    self.images.append(img_path)
-                    self.annotations.append(ann_path)
+            img_path = os.path.join(voc_root, 'JPEGImages', f'{file_name}.jpg')
+            ann_path = os.path.join(voc_root, 'Annotations', f'{file_name}.xml')
+            if os.path.exists(img_path) and os.path.exists(ann_path):
+                self.images.append(img_path)
+                self.annotations.append(ann_path)
     
     def __len__(self):
         return len(self.images)
@@ -98,7 +188,9 @@ class VOCIncrementalDataset(Dataset):
             if difficult == 1: continue
             
             class_name = obj.find('name').text
-            if class_name not in self.class_to_idx: continue
+            if class_name not in self.class_to_idx:
+                warnings.warn(f"Encountered unexpected class name {class_name}, skipped")
+                continue
             
             bbox = obj.find('bndbox')
             boxes.append([
@@ -132,6 +224,15 @@ def build_voc_dataset(config, task_id=0, is_train=True, cumulative=True):
     task_splits = config['dataset']['task_splits']
     task_classes = []
     
+    # 预先划分每个增量任务对应的图像列表
+    task_image_splits = build_incremental_image_splits(root, year, image_set, task_splits)
+    if cumulative:
+        selected_image_ids = []
+        for i in range(task_id + 1):
+            selected_image_ids.extend(task_image_splits[i])
+    else:
+        selected_image_ids = task_image_splits[task_id]
+    
     if cumulative:
         for i in range(task_id + 1):
             task_classes.extend(task_splits[i])
@@ -142,7 +243,8 @@ def build_voc_dataset(config, task_id=0, is_train=True, cumulative=True):
     
     return VOCIncrementalDataset(
         root=root, year=year, image_set=image_set,
-        task_classes=task_classes, transforms=transforms
+        task_classes=task_classes, transforms=transforms,
+        task_id=task_id, task_splits=task_splits, image_ids=selected_image_ids
     )
 
 def collate_fn(batch):

@@ -74,9 +74,9 @@ class FasterRCNNIncremental(nn.Module):
         else:
             return self.model(images)
     
-    def expand_classifier(self, new_classes):
+    def expand_classifier(self, num_new_classes):
         old_num_classes = self.num_classes
-        self.num_classes = old_num_classes + new_classes
+        self.num_classes = old_num_classes + num_new_classes
         
         old_cls_score = self.model.roi_heads.box_predictor.cls_score
         old_bbox_pred = self.model.roi_heads.box_predictor.bbox_pred
