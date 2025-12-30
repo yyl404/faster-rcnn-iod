@@ -125,14 +125,14 @@ class VOCIncrementalDataset(Dataset):
                 year = year or '2007'
                 voc_root = os.path.join(self.root, f'VOC{year}')
                 image_set_file = os.path.join(voc_root, 'ImageSets', 'Main', f'{self.image_set}.txt')
-
+                
                 if not os.path.exists(image_set_file):
                     continue
-
+                
                 with open(image_set_file, 'r') as f:
                     file_names = [x.strip() for x in f.readlines()]
-                records.extend([(year, fn) for fn in file_names])
-
+                    records.extend([(year, fn) for fn in file_names])
+            
         for year, file_name in records:
             year = year or '2007'
             voc_root = os.path.join(self.root, f'VOC{year}')

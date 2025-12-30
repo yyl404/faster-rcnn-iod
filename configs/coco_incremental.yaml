@@ -10,8 +10,8 @@ dataset:
   
   # 40 + 40
   task_splits:
-    - [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]  # Task 0: 40 classes
-    - [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]  # Task 1: 40 classes
+    - [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]  # Task 0: 40 classes
+    - [80]  # Task 1: 40 classes
 
 model:
   architecture: 'faster_rcnn'
@@ -38,7 +38,7 @@ model:
 
 training:
   batch_size: 16
-  num_epochs: 30
+  num_epochs: 40
   learning_rate: 0.00005
   momentum: 0.9
   weight_decay: 0.01
@@ -63,6 +63,15 @@ incremental:
   exemplars_per_class: 20
   freeze_backbone: false
   freeze_rpn: false
+  
+  enable_pca: false
+  enable_vspreg: false
+  enable_pseudo_labels: true
+  enable_proto_replay: true
+  proto_replay_weight: 1.0
+  proto_replay_use_base_model: true
+  num_protos_per_class: 10
+  proto_iou_threshold: 0.5
 
 evaluation:
   batch_size: 1

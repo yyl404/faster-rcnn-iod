@@ -25,10 +25,12 @@ def build_incremental_image_splits(ann_file: str, task_splits: Sequence[Sequence
     coco = COCO(ann_file)
     img_ids = list(sorted(coco.imgs.keys()))
 
+    # 将 COCO 原始 category_id 映射到连续的 1-based 类别索引
+    # 这里的「连续类别索引」约定与 VOC 保持一致：1..K 为前景类，0 预留给背景（仅在模型内部使用）
     coco_labels_to_continuous: Dict[int, int] = {}
     coco_categories = sorted(coco.getCatIds())
     for idx, cat_id in enumerate(coco_categories):
-        coco_labels_to_continuous[cat_id] = idx + 1  # 1-based
+        coco_labels_to_continuous[cat_id] = idx + 1  # 1-based, 与 task_splits 直接对齐
 
     num_tasks = len(task_splits)
     ratio = [0.0 for _ in range(num_tasks)]
@@ -39,19 +41,21 @@ def build_incremental_image_splits(ann_file: str, task_splits: Sequence[Sequence
         if len(ann_ids) == 0:
             continue
         anns = coco.loadAnns(ann_ids)
-        labels_minus1 = []
+        labels: List[int] = []
         for ann in anns:
             cat_id = ann["category_id"]
             if cat_id not in coco_labels_to_continuous:
                 continue
-            lbl = coco_labels_to_continuous[cat_id] - 1  # 与 task_splits 中的 0-based 对齐
-            labels_minus1.append(lbl)
-        if not labels_minus1:
+            # 直接使用 1-based 连续类别索引，与 task_splits 中的类别编号保持一致
+            lbl = coco_labels_to_continuous[cat_id]
+            labels.append(lbl)
+        if not labels:
             continue
 
         related = []
         for t_idx, cls_ids in enumerate(task_splits):
-            if any(lbl in cls_ids for lbl in labels_minus1):
+            # cls_ids 与 VOC 中的 task_splits 一样，直接使用 1-based 类别编号
+            if any(lbl in cls_ids for lbl in labels):
                 related.append(t_idx)
         if not related:
             continue
@@ -77,6 +81,8 @@ class COCOIncrementalDataset(Dataset):
         else:
             self.ids = list(sorted(self.coco.imgs.keys()))
         
+        # 与 build_incremental_image_splits 使用相同的 1-based 连续类别映射，
+        # 这样 task_splits / task_classes 可以直接使用 1..K 的类别编号（与 VOC 逻辑一致）
         self.coco_labels_to_continuous = {}
         coco_categories = sorted(self.coco.getCatIds())
         for idx, cat_id in enumerate(coco_categories):
@@ -155,22 +161,25 @@ def build_coco_dataset(config, task_id=0, is_train=True, cumulative=True):
         img_dir = os.path.join(data_root, config['dataset']['val_img_dir'])
     
     task_splits = config['dataset']['task_splits']
-    task_classes = []
+    task_classes: List[int] = []
     
     # 预划分每个增量任务的图像
+    # 这里约定 task_splits 中的类别编号与 COCO 连续类别索引一致（1..K），
+    # 与 VOC 的实现风格保持一致。
     task_image_splits = build_incremental_image_splits(ann_file, task_splits)
     if cumulative:
-        selected_image_ids = []
+        selected_image_ids: List[int] = []
         for i in range(task_id + 1):
             selected_image_ids.extend(task_image_splits[i])
     else:
         selected_image_ids = task_image_splits[task_id]
 
+    # 与 VOC 一致：task_splits 直接使用 1-based 类别索引，不再做 +1/-1 偏移
     if cumulative:
         for i in range(task_id + 1):
-            task_classes.extend([c + 1 for c in task_splits[i]])
+            task_classes.extend(task_splits[i])
     else:
-        task_classes = [c + 1 for c in task_splits[task_id]]
+        task_classes = task_splits[task_id]
     
     transforms = get_transform(is_train)
     return COCOIncrementalDataset(

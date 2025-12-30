@@ -16,6 +16,7 @@ from models import FasterRCNNIncremental
 from core import IncrementalTrainer, Evaluator
 from core.pca import FeatureSpaceCalculator
 from core.vspreg import VSPRegLoss, load_vsp_spaces
+from core.prototypes import PrototypeReplayLoss
 from datasets import build_voc_dataset, build_coco_dataset
 from utils import load_config, setup_logger, print_config
 from utils.config import save_config
@@ -78,7 +79,8 @@ def main(args):
     max_size = config['model'].get('max_size', 1333)
     
     model = FasterRCNNIncremental(
-        num_classes=config['model']['num_classes'],
+        # num_classes=config['model']['num_classes'],
+        num_classes=len(config['dataset']['task_splits'][0])+1,
         backbone=config['model']['backbone'],
         pretrained=config['model']['pretrained'],
         pretrained_path=config['model'].get('pretrained_path', None),
@@ -128,9 +130,12 @@ def main(args):
     enable_pca = config['incremental'].get('enable_pca', True)
     enable_vspreg = config['incremental'].get('enable_vspreg', True)
     enable_pseudo_labels = config['incremental'].get('enable_pseudo_labels', True)
+    enable_proto_replay = config['incremental'].get('enable_proto_replay', True)
     vsp_alpha = config['incremental'].get('vsp_alpha', 0.9)
     vsp_beta = config['incremental'].get('vsp_beta', 0.1)
     vsp_weight = config['incremental'].get('vsp_weight', 1.0)
+    proto_replay_weight = config['incremental'].get('proto_replay_weight', 1.0)
+    proto_replay_use_base_model = config['incremental'].get('proto_replay_use_base_model', True)
     
     results_all_tasks = OrderedDict()
     
@@ -146,9 +151,10 @@ def main(args):
         logger.info(f"\n{'='*80}\nTask {task_id}\n{'='*80}")
 
         # Copy base model
-        if task_id > 0 and (enable_pseudo_labels or enable_vspreg):
+        if task_id > 0 and (enable_pseudo_labels or enable_vspreg or enable_proto_replay):
             base_model = deepcopy(model)
             base_model.eval()
+            base_model.model.roi_heads.score_threshold = 0.5
             for name, parameter in base_model.named_parameters():
                 parameter.requires_grad_(False)
         else:
@@ -177,6 +183,23 @@ def main(args):
             vsp_loss = VSPRegLoss(model, base_model, module_names, components, variances, means,
                                   alpha=vsp_alpha, beta=vsp_beta)
         
+        # 2.5. Load Prototype Replay
+        proto_replay_loss = None
+        if enable_proto_replay and task_id > 0:
+            proto_path = os.path.join(src_checkpoint_dir if src_checkpoint_dir else config['training']['checkpoint_dir'],
+                                     f'prototypes_task_{task_id-1}.pt')
+            if os.path.exists(proto_path):
+                logger.info(f"[Prototype Replay] Loading prototypes from Task {task_id-1}...")
+                proto_data = torch.load(proto_path, map_location=device)
+                prototypes = proto_data['prototypes']
+                proto_replay_loss = PrototypeReplayLoss(
+                    model, base_model, prototypes, device,
+                    use_base_model=proto_replay_use_base_model
+                )
+                logger.info(f"[Prototype Replay] Loaded {sum(p.shape[0] if p is not None else 0 for p in prototypes)} prototypes")
+            else:
+                logger.warning(f"[Prototype Replay] Prototype file not found: {proto_path}. Skipping prototype replay.")
+        
         # 3. Expand Classifier
         if task_id > 0:
             num_new_classes = len(config['dataset']['task_splits'][task_id])
@@ -186,7 +209,9 @@ def main(args):
         best_model_path = trainer.train_task(task_id, train_dataset, val_dataset,
                                              evaluator=evaluator,
                                              base_model=base_model if enable_pseudo_labels else None,
-                                             vsp_loss=vsp_loss, vsp_weight=vsp_weight if enable_vspreg else 0.0)
+                                             vsp_loss=vsp_loss, vsp_weight=vsp_weight if enable_vspreg else 0.0,
+                                             proto_replay_loss=proto_replay_loss,
+                                             proto_replay_weight=proto_replay_weight if enable_proto_replay else 0.0)
         
         # 5. Load Best Model
         if best_model_path and os.path.exists(best_model_path):
@@ -201,11 +226,41 @@ def main(args):
                 logger.info(f"[PCA] Feature space for Task {task_id} already exists. Skipping PCA computation.")
             else:
                 logger.info(f"[PCA] Calculating Feature Space for Task {task_id}...")
-                from datasets.voc import collate_fn 
-                pca_loader = torch.utils.data.DataLoader(
-                    train_dataset, batch_size=4, shuffle=True, num_workers=4, collate_fn=collate_fn
-                )
-                pca_calculator.compute_and_save(pca_loader, task_id=task_id)
+            from datasets.voc import collate_fn 
+            pca_loader = torch.utils.data.DataLoader(
+                train_dataset, batch_size=4, shuffle=True, num_workers=4, collate_fn=collate_fn
+            )
+            pca_calculator.compute_and_save(pca_loader, task_id=task_id)
+        
+        # 6.5. Generate Prototypes (for next task)
+        if enable_proto_replay and task_id < num_tasks - 1:
+            proto_path = os.path.join(final_checkpoint_dir, f'prototypes_task_{task_id}.pt')
+            if os.path.exists(proto_path) and task_id < start_task:
+                logger.info(f"[Prototype] Prototypes for Task {task_id} already exist. Skipping generation.")
+            else:
+                logger.info(f"[Prototype] Generating prototypes for Task {task_id}...")
+                try:
+                    import subprocess
+                    import sys
+                    tools_dir = os.path.join(os.path.dirname(__file__), 'tools')
+                    generate_script = os.path.join(tools_dir, 'generate_prototypes.py')
+                    
+                    cmd = [
+                        sys.executable, generate_script,
+                        '--model', best_model_path,
+                        '--config', args.config,
+                        '--output', proto_path,
+                        '--device', str(device),
+                        '--num_protos', str(config['incremental'].get('num_protos_per_class', 10)),
+                        '--iou_threshold', str(config['incremental'].get('proto_iou_threshold', 0.5)),
+                        '--task_id', str(task_id)
+                    ]
+                    subprocess.run(cmd, check=True)
+                    logger.info(f"[Prototype] Prototypes saved to {proto_path}")
+                except Exception as e:
+                    logger.error(f"[Prototype] Failed to generate prototypes: {e}")
+                    import traceback
+                    traceback.print_exc()
         
         # 7. Comprehensive Evaluation
         logger.info(f"Evaluating Task {task_id}...")
@@ -262,7 +317,7 @@ def main(args):
 
 if __name__ == '__main__':
     import setproctitle
-    setproctitle.setproctitle('YYL-train-rcnn')
+    setproctitle.setproctitle('yyl-train-rcnn')
     parser = argparse.ArgumentParser(description='Incremental Learning Training Script')
     parser.add_argument('--config', type=str, required=True,
                         help='Path to configuration YAML file')

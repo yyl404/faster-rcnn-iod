@@ -16,8 +16,13 @@ dataset:
   
   # Incremental task splits
   task_splits:
+    # - [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    # - [11, 12, 13, 14, 15]
+    # - [16, 17, 18, 19, 20]
     - [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     - [16, 17, 18, 19, 20]
+    # - [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    # - [20]
 
   # Class names (20 VOC classes + background)
   classes:
@@ -91,7 +96,7 @@ training:
   checkpoint_dir: './checkpoints_voc'
   
   # Device
-  device: 'cuda:1'
+  device: 'cuda:2'
   num_workers: 8
 
 incremental:
@@ -108,6 +113,15 @@ incremental:
   # Fine-tuning settings
   freeze_backbone: false
   freeze_rpn: false
+
+  enable_pca: true
+  enable_vspreg: true
+  enable_pseudo_labels: true
+  enable_proto_replay: true
+  proto_replay_weight: 0.5
+  proto_replay_use_base_model: true
+  num_protos_per_class: 20
+  proto_iou_threshold: 0.5
 
 evaluation:
   batch_size: 1
